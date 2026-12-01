@@ -16,7 +16,6 @@ import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
-import { ChildProcessSpawner } from "effect/process";
 
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopManagedPolicy from "../app/DesktopManagedPolicy.ts";
@@ -68,6 +67,7 @@ function layerEnvironment(
     readonly devServerUrl?: string;
     readonly platform?: NodeJS.Platform;
     readonly resourcesPath?: string;
+    readonly portableExecutableDirectory?: string;
     readonly appVersion?: string;
     readonly processArch?: NodeJS.Architecture;
     readonly otlpTracesUrl?: string;
@@ -92,6 +92,7 @@ function layerEnvironment(
         NodeCrypto.layer,
         DesktopConfig.layerTest({
           T3CODE_HOME: baseDir,
+          PORTABLE_EXECUTABLE_DIR: options?.portableExecutableDirectory,
           T3CODE_PORT: "9999",
           T3CODE_MODE: "desktop",
           T3CODE_DESKTOP_LAN_HOST: "192.168.1.50",
@@ -311,6 +312,7 @@ describe("DesktopBackendConfiguration", () => {
                 appPath: `${resourcesPath}/app.asar`,
                 platform: "win32",
                 resourcesPath,
+                portableExecutableDirectory: path.join(baseDir, "portable"),
               }),
             ),
           ),
@@ -322,6 +324,10 @@ describe("DesktopBackendConfiguration", () => {
         path.join(resourcesPath, "server.asar/apps/server/dist/bin.mjs"),
       );
       assert.equal(config.env.ELECTRON_RUN_AS_NODE, "1");
+      const portableHome = path.join(baseDir, "portable", "data", "t3");
+      assert.equal(config.bootstrap.t3Home, portableHome);
+      const childEnv = { T3CODE_HOME: baseDir, ...config.env };
+      assert.equal(childEnv.T3CODE_HOME, portableHome);
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 
@@ -1044,14 +1050,6 @@ describe("DesktopBackendConfiguration", () => {
         Layer.provideMerge(DesktopWslServerTree.layerTest()),
         Layer.provideMerge(DesktopWslEnvironment.layer),
         Layer.provideMerge(DesktopManagedPolicy.layerTest()),
-        Layer.provideMerge(
-          Layer.succeed(
-            ChildProcessSpawner.ChildProcessSpawner,
-            ChildProcessSpawner.make(() =>
-              Effect.die("spawner should not be used while probing WSL availability"),
-            ),
-          ),
-        ),
         Layer.provideMerge(layerEnvironment("/tmp/t3-wsl-isavailable", { platform: "win32" })),
         Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
       ),

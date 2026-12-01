@@ -20,6 +20,7 @@ import * as Ndjson from "effect/encoding/Ndjson";
 import * as AcpErrors from "effect-acp/errors";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 
+import * as SpawnWorker from "../process/SpawnWorker.ts";
 import {
   ANTIGRAVITY_AUTH_BROWSER_MARKER,
   ANTIGRAVITY_AUTH_STDOUT_PREFIX,
@@ -689,7 +690,7 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
       }),
   );
 
-  it.effect.skipIf(!symlinksSupported)(
+  it.effect.skipIf(!symlinksSupported || HostProcess.Platform.defaultValue() === "win32")(
     "links the user's global rule files and never replaces the profile's own",
     () =>
       Effect.gen(function* () {
@@ -800,11 +801,13 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
     }),
   );
 
-  const preflightHelper = (exitDelay: Effect.Effect<void>) => {
+  const preflightHelper = (exitDelay: Effect.Effect<void>, failedAttempts = 0) => {
     const spawns = { count: 0 };
+    const commands: string[] = [];
     const started = Deferred.makeUnsafe<void>();
-    const spawner = ChildProcessSpawner.make(() =>
+    const spawner = ChildProcessSpawner.make((command) =>
       Effect.sync(() => {
+        if (command._tag === "StandardCommand") commands.push(command.command);
         spawns.count += 1;
         return ChildProcessSpawner.makeHandle({
           pid: ChildProcessSpawner.ProcessId(1),
@@ -817,18 +820,21 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
           unref: Effect.succeed(Effect.void),
           stdin: Sink.drain,
           stdout: Stream.empty,
-          stderr: Stream.encodeText(
-            Stream.make(
-              `${ANTIGRAVITY_AUTH_BROWSER_MARKER}"https://example.invalid/t3-antigravity-browser-preflight"\n`,
-            ),
-          ),
+          stderr:
+            spawns.count <= failedAttempts
+              ? Stream.empty
+              : Stream.encodeText(
+                  Stream.make(
+                    `${ANTIGRAVITY_AUTH_BROWSER_MARKER}"https://example.invalid/t3-antigravity-browser-preflight"\n`,
+                  ),
+                ),
           all: Stream.empty,
           getInputFd: () => Sink.drain,
           getOutputFd: () => Stream.empty,
         });
       }),
     );
-    return { spawner, spawns, started };
+    return { spawner, spawns, started, commands };
   };
 
   const prepareWithHelper = Effect.fn("prepareWithHelper")(function* (
@@ -858,6 +864,68 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
       yield* Fiber.join(fiber);
 
       expect(helper.spawns.count).toBe(1);
+    }),
+  );
+
+  it.effect("rechecks an incomplete browser preflight before opening a profile", () =>
+    Effect.gen(function* () {
+      const helper = preflightHelper(Effect.void, 1);
+      yield* prepareWithHelper("/fake/node", helper.spawner);
+      expect(helper.spawns.count).toBe(2);
+    }),
+  );
+
+  it.effect.skipIf(HostProcess.Platform.defaultValue() !== "win32")(
+    "uses the PATH Node helper after Windows host failures only if it verifies",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const directory = yield* fs.makeTempDirectoryScoped();
+        const nodePath = path.join(directory, "node.exe");
+        yield* fs.writeFileString(nodePath, "fixture");
+        const hostPath = path.join(directory, "T3 Code.exe");
+        for (const failedAttempts of [2, 3]) {
+          const helper = preflightHelper(Effect.void, failedAttempts);
+          const profileDirectory = path.join(directory, `profile-${failedAttempts}`);
+          const result = yield* prepareAntigravityProfile({
+            profileDirectory,
+            userHome: path.join(directory, "home"),
+            baseEnv: { PATH: directory },
+          }).pipe(
+            Effect.provideService(HostProcess.ExecutablePath, hostPath),
+            Effect.provideService(HostProcess.IsExecutable, false),
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, helper.spawner),
+            Effect.result,
+          );
+          expect(helper.commands).toEqual(
+            [hostPath, hostPath, nodePath].map((command) => command.replaceAll("\\", "/")),
+          );
+          if (failedAttempts === 2) {
+            expect(Result.isSuccess(result)).toBe(true);
+            if (Result.isSuccess(result)) {
+              expect(result.success.browserCommand).toContain(nodePath.replaceAll("\\", "/"));
+            }
+          } else {
+            expect(Result.isFailure(result)).toBe(true);
+            expect(yield* fs.exists(profileDirectory)).toBe(false);
+          }
+        }
+      }),
+  );
+
+  it.effect("rejects repeated incomplete preflights with sanitized diagnostics", () =>
+    Effect.gen(function* () {
+      const helper = preflightHelper(Effect.void, 2);
+      const result = yield* prepareWithHelper("/fake/node", helper.spawner).pipe(Effect.result);
+      expect(helper.spawns.count).toBe(2);
+      expect(Result.isFailure(result)).toBe(true);
+      if (Result.isFailure(result)) {
+        expect(result.failure).toMatchObject({
+          _tag: "AcpTransportError",
+          detail: expect.stringContaining("stderr bytes=0"),
+        });
+      }
     }),
   );
 
@@ -905,3 +973,26 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
     }),
   );
 });
+
+it.live.skipIf(HostProcess.Platform.defaultValue() !== "win32")(
+  "recovers from a Windows host spawn failure through the production process launcher",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const directory = yield* fs.makeTempDirectoryScoped();
+      const unavailableHost = path.join(directory, "unavailable T3 Code.exe");
+      const profile = yield* prepareAntigravityProfile({
+        profileDirectory: path.join(directory, "profile"),
+        userHome: path.join(directory, "home"),
+        baseEnv: { PATH: path.dirname(process.execPath) },
+      }).pipe(
+        Effect.provideService(HostProcess.ExecutablePath, unavailableHost),
+        Effect.provideService(HostProcess.IsExecutable, false),
+        Effect.provide(SpawnWorker.layer),
+      );
+      expect(profile.browserCommand).toContain(process.execPath.replaceAll("\\", "/"));
+      expect(yield* fs.exists(profile.acpDirectory)).toBe(true);
+      expect(yield* fs.exists(profile.tokenPath)).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);

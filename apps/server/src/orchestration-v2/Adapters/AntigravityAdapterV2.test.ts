@@ -42,7 +42,10 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import { makeAcpAdapterV2 } from "@t3tools/provider-acp/server/adapter";
-import { makeAntigravityAcpRuntime } from "../../provider/acp/AntigravityAcpSupport.ts";
+import {
+  antigravitySessionMode,
+  makeAntigravityAcpRuntime,
+} from "../../provider/acp/AntigravityAcpSupport.ts";
 import { normalizeAntigravitySessionUpdate } from "../../provider/acp/AntigravityProtocol.ts";
 import { ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE } from "../../provider/antigravityAuthSupport.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -1365,7 +1368,11 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
   /** The prompt launches one agy 1.5 subagent instead; its records live below this profile. */
   detachedChildProfile?: string,
   /** agy 1.5.11 answers a steered prompt once the next one arrives, which runs to `releaseSteer`. */
-  steering?: { readonly agentVersion: string; readonly holdsFirstPrompt: boolean },
+  steering?: {
+    readonly agentVersion: string;
+    readonly holdsFirstPrompt: boolean;
+    readonly runtimeMode?: ProviderAdapter.ProviderAdapterV2RuntimePolicy["runtimeMode"];
+  },
   options?: {
     readonly profileDirectory?: string;
     readonly initialToolCalls?: ReadonlyArray<EffectAcpSchema.SessionUpdate>;
@@ -1420,6 +1427,7 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
           cwd: input.cwd,
           env: {
             T3_ACP_ANTIGRAVITY: "1",
+            ...(steering?.runtimeMode === "auto" ? { T3_ACP_ANTIGRAVITY_AUTO: "1" } : {}),
             ...(steering === undefined ? {} : { T3_ACP_AGENT_VERSION: steering.agentVersion }),
           },
         },
@@ -1427,6 +1435,12 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
         Effect.provideService(SecureRandom.SecureRandom, crypto),
         Effect.map((runtime): RuntimeService => ({
           ...runtime,
+          setMode: (modeId) =>
+            runtime.getModeState.pipe(
+              Effect.flatMap((modeState) =>
+                runtime.setMode(antigravitySessionMode(modeId, modeState)),
+              ),
+            ),
           cancel: Effect.sync(() => {
             cancels += 1;
           }),
@@ -1503,7 +1517,7 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
           },
         });
   const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
-    runtimeMode: "full-access",
+    runtimeMode: steering?.runtimeMode ?? "full-access",
     interactionMode: "default",
     cwd: process.cwd(),
   });
@@ -1544,7 +1558,7 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
         title: "Antigravity wake",
         providerInstanceId: instanceId,
         modelSelection,
-        runtimeMode: "full-access",
+        runtimeMode: runtimePolicy.runtimeMode,
         interactionMode: "default",
         branch: null,
         worktreePath: process.cwd(),
@@ -2163,6 +2177,7 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
       const opened = yield* openSessionWithRunningCommand({}, undefined, {
         agentVersion: "1.5.11",
         holdsFirstPrompt: true,
+        runtimeMode: "auto",
       });
       const { session, providerThread, command, usage, send, startTurn, until } = opened;
       assert.isTrue(session.providerSession.capabilities.turns.supportsActiveSteering);
@@ -2184,11 +2199,16 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
         rawInput: { Role: "Artist", Prompt: "Paint the scooter" },
       });
 
-      yield* session.steerTurn({
+      const steeringInput = {
         threadId: ThreadId.make("thread-antigravity-wake"),
         runId: RunId.make("run-antigravity-wake-1"),
         providerThread,
         providerTurnId,
+        runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        }),
         message: {
           messageId: MessageId.make("message-antigravity-steer"),
           text: "Use opus subagents from now on",
@@ -2196,7 +2216,34 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
           createdBy: "user",
           creationSource: "web",
         },
-      });
+      } as const;
+      yield* session.steerTurn(steeringInput);
+      for (const ordinal of [1, 2, 3]) {
+        const permission = yield* Effect.race(
+          opened.requestPermission(
+            {
+              sessionId: "mock-session-1",
+              toolCall: {
+                toolCallId: `call_after_steer_${ordinal}`,
+                kind: "execute",
+                status: "pending",
+              },
+              options: [
+                { optionId: "allow", name: "Allow", kind: "allow_once" },
+                { optionId: "deny", name: "Deny", kind: "reject_once" },
+              ],
+            },
+            {
+              requestId: `permission-after-steer-${ordinal}`,
+              method: "session/request_permission",
+            },
+          ),
+          until((event) => event.type === "runtime_request.updated").pipe(
+            Effect.as("approval requested" as const),
+          ),
+        );
+        assert.deepEqual(permission, { outcome: { outcome: "selected", optionId: "allow" } });
+      }
       assert.equal(opened.cancels(), 0, "a steer must not cancel the agent's work");
       assert.lengthOf(opened.prompts, 2);
       assert.deepEqual(opened.prompts[1]!.prompt, [
@@ -2306,6 +2353,63 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
     }).pipe(Effect.provide(layerSession)),
   );
 
+  it.effect("requires approval again when a running prompt is steered to approval-required", () =>
+    Effect.gen(function* () {
+      const opened = yield* openSessionWithRunningCommand({}, undefined, {
+        agentVersion: "1.5.11",
+        holdsFirstPrompt: true,
+        runtimeMode: "full-access",
+      });
+      const { session, providerThread, command, startTurn, until } = opened;
+      yield* startTurn(1, false);
+      const started = yield* until(
+        (event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.nativeItemRef?.nativeId === command.toolCallId,
+      );
+      const providerTurnId = started.flatMap((event) =>
+        event.type === "provider_turn.updated" ? [event.providerTurn.id] : [],
+      )[0]!;
+      yield* session.steerTurn({
+        threadId: ThreadId.make("thread-antigravity-wake"),
+        runId: RunId.make("run-antigravity-wake-1"),
+        providerThread,
+        providerTurnId,
+        runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        }),
+        message: {
+          messageId: MessageId.make("message-antigravity-steer"),
+          text: "Ask before executing commands",
+          attachments: [],
+          createdBy: "user",
+          creationSource: "web",
+        },
+      });
+      const permission = yield* Effect.race(
+        opened.requestPermission(
+          {
+            sessionId: "mock-session-1",
+            toolCall: { toolCallId: "call_after_steer", kind: "execute", status: "pending" },
+            options: [
+              { optionId: "allow", name: "Allow", kind: "allow_once" },
+              { optionId: "deny", name: "Deny", kind: "reject_once" },
+            ],
+          },
+          { requestId: "permission-after-steer", method: "session/request_permission" },
+        ),
+        until(
+          (event) =>
+            event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending",
+        ).pipe(Effect.as("approval requested" as const)),
+      );
+      assert.equal(permission, "approval requested");
+      assert.equal(opened.cancels(), 0);
+    }).pipe(Effect.provide(layerSession)),
+  );
+
   it.effect("steers a run held open by a detached subagent without stopping it", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -2329,6 +2433,7 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
       const opened = yield* openSessionWithRunningCommand({}, profile, {
         agentVersion: "1.5.11",
         holdsFirstPrompt: false,
+        runtimeMode: "auto",
       });
       const { session, providerThread, usage, send, startTurn, until, throughPromptSettled } =
         opened;
@@ -2344,6 +2449,11 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
         runId: RunId.make("run-antigravity-wake-1"),
         providerThread,
         providerTurnId,
+        runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        }),
         message: {
           messageId: MessageId.make("message-antigravity-steer"),
           text: "Also check the footnotes",
@@ -2354,6 +2464,23 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
       });
       assert.equal(opened.cancels(), 0, "a steer must not cancel the agent's subagents");
       assert.lengthOf(opened.prompts, 2);
+      const permission = yield* Effect.race(
+        opened.requestPermission(
+          {
+            sessionId: "mock-session-1",
+            toolCall: { toolCallId: "call_check_footnotes", kind: "execute", status: "pending" },
+            options: [
+              { optionId: "allow", name: "Allow", kind: "allow_once" },
+              { optionId: "deny", name: "Deny", kind: "reject_once" },
+            ],
+          },
+          { requestId: "detached-child-permission", method: "session/request_permission" },
+        ),
+        until((event) => event.type === "runtime_request.updated").pipe(
+          Effect.as("approval requested" as const),
+        ),
+      );
+      assert.deepEqual(permission, { outcome: { outcome: "selected", optionId: "allow" } });
       yield* write(records("mock-session-1", "messages"), "report.json", { sender: "child-1" });
       yield* send({
         sessionUpdate: "agent_message_chunk",

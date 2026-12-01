@@ -1778,7 +1778,7 @@ interface AcpNativeBuildConfiguration {
 }
 
 interface ActiveAcpTurn {
-  readonly input: ProviderAdapter.ProviderAdapterV2TurnInput;
+  input: ProviderAdapter.ProviderAdapterV2TurnInput;
   readonly providerTurnId: OrchestrationV2ProviderTurn["id"];
   readonly nativeThreadId: string;
   readonly nativeTurnId: string;
@@ -10858,7 +10858,57 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   detail: `Provider turn ${turnInput.providerTurnId} is not active and cannot be steered.`,
                 });
               }
+              const runtimePolicy = turnInput.runtimePolicy;
               const generation = yield* Ref.get(runtimeCallbackGeneration);
+              if (runtimePolicy !== undefined) {
+                const previousPolicy = context.input.runtimePolicy;
+                const needsConfiguration =
+                  runtimePolicy.runtimeMode !== previousPolicy.runtimeMode ||
+                  runtimePolicy.interactionMode !== previousPolicy.interactionMode ||
+                  runtimePolicy.maxRuntimeMode !== previousPolicy.maxRuntimeMode ||
+                  (yield* Ref.get(activeSelection)) === null;
+                // Configuration can invoke client methods; keep the stricter mode until it succeeds.
+                const transitionPolicy = {
+                  ...runtimePolicy,
+                  runtimeMode: isRuntimeModeAbove(
+                    runtimePolicy.runtimeMode,
+                    previousPolicy.runtimeMode,
+                  )
+                    ? previousPolicy.runtimeMode
+                    : runtimePolicy.runtimeMode,
+                  interactionMode:
+                    previousPolicy.interactionMode === "plan"
+                      ? ("plan" as const)
+                      : runtimePolicy.interactionMode,
+                };
+                const updated = yield* runRuntimeCallbackAtGeneration(
+                  generation,
+                  Effect.sync(() => {
+                    if (context.finalized || context.interrupted) return false;
+                    context.input = { ...context.input, runtimePolicy: transitionPolicy };
+                    latestRuntimePolicy = transitionPolicy;
+                    return true;
+                  }),
+                );
+                if (!Option.contains(updated, true)) {
+                  return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                    driver,
+                    detail: `Provider turn ${turnInput.providerTurnId} ended before it could be steered.`,
+                  });
+                }
+                if (needsConfiguration) {
+                  const setup = yield* Ref.get(activeSessionSetup);
+                  if (setup === null) {
+                    return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                      driver,
+                      detail: `ACP session ${context.nativeThreadId} has no active setup metadata`,
+                    });
+                  }
+                  yield* configureSession(setup, context.input.modelSelection, runtimePolicy);
+                  yield* Ref.set(activeSelection, context.input.modelSelection);
+                  yield* Ref.set(activeInteractionMode, runtimePolicy.interactionMode);
+                }
+              }
               const checkPromptOutcome =
                 flavor.watchPromptOutcome === undefined
                   ? undefined
@@ -10868,6 +10918,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 generation,
                 Effect.gen(function* () {
                   if (context.finalized || context.interrupted) return false;
+                  if (runtimePolicy !== undefined) {
+                    context.input = { ...context.input, runtimePolicy };
+                    latestRuntimePolicy = runtimePolicy;
+                  }
                   const compactionMarker = (yield* Ref.get(compactionMarkers)).get(
                     context.nativeThreadId,
                   );
