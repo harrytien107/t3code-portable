@@ -260,6 +260,7 @@ const readCloudCodeModelQuotaLimits = Effect.fn("AntigravityUsage.readCloudCodeM
             headers: {
               Authorization: `Bearer ${input.accessToken}`,
               "Content-Type": "application/json",
+              "User-Agent": "antigravity",
             },
             body: encodeJson(body),
             signal: AbortSignal.any([signal, AbortSignal.timeout(CLOUD_CODE_TIMEOUT_MS)]),
@@ -271,7 +272,11 @@ const readCloudCodeModelQuotaLimits = Effect.fn("AntigravityUsage.readCloudCodeM
       }).pipe(Effect.orElseSucceed(() => undefined));
 
     const loaded = yield* postJson("/v1internal:loadCodeAssist", {
-      metadata: { ideType: "ANTIGRAVITY" },
+      metadata: {
+        ideType: "ANTIGRAVITY",
+        platform: "PLATFORM_UNSPECIFIED",
+        pluginType: "GEMINI",
+      },
     });
     const projectValue = Option.getOrUndefined(
       decodeCloudCodeLoadResponse(loaded),

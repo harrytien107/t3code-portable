@@ -416,12 +416,18 @@ describe("Antigravity usage limits", () => {
         yield* fs.writeFileString(executablePath, script);
         if (!isWindows) yield* fs.chmod(executablePath, 0o755);
 
-        const requests: Array<{ url: string; auth: string | null; body: unknown }> = [];
+        const requests: Array<{
+          url: string;
+          auth: string | null;
+          userAgent: string | null;
+          body: unknown;
+        }> = [];
         const fetchImpl: typeof globalThis.fetch = async (url, init) => {
           const headers = new Headers(init?.headers);
           requests.push({
             url: String(url),
             auth: headers.get("authorization"),
+            userAgent: headers.get("user-agent"),
             body: init?.body ? JSON.parse(String(init.body)) : undefined,
           });
           if (String(url).endsWith("/v1internal:loadCodeAssist")) {
@@ -491,11 +497,19 @@ describe("Antigravity usage limits", () => {
           {
             url: "https://cloudcode.test/v1internal:loadCodeAssist",
             auth: "Bearer oauth-token-123",
-            body: { metadata: { ideType: "ANTIGRAVITY" } },
+            userAgent: "antigravity",
+            body: {
+              metadata: {
+                ideType: "ANTIGRAVITY",
+                platform: "PLATFORM_UNSPECIFIED",
+                pluginType: "GEMINI",
+              },
+            },
           },
           {
             url: "https://cloudcode.test/v1internal:fetchAvailableModels",
             auth: "Bearer oauth-token-123",
+            userAgent: "antigravity",
             body: { project: "aicode-consumers" },
           },
         ]);
