@@ -118,6 +118,7 @@ export const appThread = (input: {
   readonly interactionMode?: ProviderInteractionMode;
   readonly worktreePath?: string | null;
   readonly activeProviderThreadId?: OrchestrationV2AppThread["activeProviderThreadId"];
+  readonly lineage?: OrchestrationV2AppThread["lineage"];
 }): OrchestrationV2AppThread => ({
   id: input.threadId,
   createdBy: "user",
@@ -131,7 +132,7 @@ export const appThread = (input: {
   branch: null,
   worktreePath: input.worktreePath ?? null,
   activeProviderThreadId: input.activeProviderThreadId ?? null,
-  lineage: {
+  lineage: input.lineage ?? {
     parentThreadId: null,
     relationshipToParent: null,
     rootThreadId: input.threadId,
@@ -315,6 +316,7 @@ export interface AdapterHarness {
     readonly runtimePolicy?: Partial<ProviderAdapter.ProviderAdapterRuntimePolicy>;
     readonly existingProviderThread?: OrchestrationV2ProviderThread;
     readonly forceNewNativeThread?: boolean;
+    readonly lineage?: OrchestrationV2AppThread["lineage"];
   }) => Effect.Effect<ThreadHandle, ProviderAdapter.ProviderAdapterError>;
   readonly events: () => ReadonlyArray<ProviderAdapter.ProviderAdapterEvent>;
   readonly eventsOf: <Type extends ProviderAdapter.ProviderAdapterEvent["type"]>(
@@ -700,6 +702,7 @@ export const open = Effect.fn("AdapterHarness.open")(function* (
         interactionMode: policy.interactionMode,
         worktreePath: policy.cwd,
         activeProviderThreadId: initialProviderThread.id,
+        ...(threadOptions.lineage === undefined ? {} : { lineage: threadOptions.lineage }),
       });
 
       let ordinalCounter = 0;

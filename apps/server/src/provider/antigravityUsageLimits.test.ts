@@ -389,5 +389,117 @@ describe("Antigravity usage limits", () => {
         expect(yield* usage.accountEmail).toBe(expected);
       }).pipe(Effect.scoped),
     );
+
+    it.effect("falls back to Cloud Code model quota when `agy usage --json` fails", () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const isWindows = yield* HostProcess.isWindows;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-fallback-" });
+        const profileDirectory = path.join(root, "profile");
+        yield* fs.makeDirectory(path.join(profileDirectory, "antigravity-acp"), {
+          recursive: true,
+        });
+        yield* fs.writeFileString(
+          path.join(profileDirectory, "antigravity-acp", "antigravity-oauth-token"),
+          JSON.stringify({ token: { access_token: "oauth-token-123" } }),
+        );
+        const executablePath = path.join(root, isWindows ? "agy.cmd" : "agy");
+        const script = isWindows
+          ? [
+              "@echo off",
+              `echo I1213 18:43:30.899282       1 server_oauth.go:314] applyAuthResult: email=person@x.com, authMethod=consumer, quotaProject=> "%~2"`,
+              "echo Error: INTERNAL 1>&2",
+              "exit /b 1",
+            ].join("\r\n")
+          : ["#!/bin/sh", writeLoginLog, "echo 'Error: INTERNAL' >&2", "exit 1"].join("\n");
+        yield* fs.writeFileString(executablePath, script);
+        if (!isWindows) yield* fs.chmod(executablePath, 0o755);
+
+        const requests: Array<{ url: string; auth: string | null; body: unknown }> = [];
+        const fetchImpl: typeof globalThis.fetch = async (url, init) => {
+          const headers = new Headers(init?.headers);
+          requests.push({
+            url: String(url),
+            auth: headers.get("authorization"),
+            body: init?.body ? JSON.parse(String(init.body)) : undefined,
+          });
+          if (String(url).endsWith("/v1internal:loadCodeAssist")) {
+            return new Response(JSON.stringify({ cloudaicompanionProject: "aicode-consumers" }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          if (String(url).endsWith("/v1internal:fetchAvailableModels")) {
+            return new Response(
+              JSON.stringify({
+                models: {
+                  tab_flash_lite_preview: {
+                    modelProvider: "MODEL_PROVIDER_GOOGLE",
+                    quotaInfo: { remainingFraction: 1 },
+                  },
+                  "gemini-4-hydrogen-sonar": {
+                    modelProvider: "MODEL_PROVIDER_GOOGLE",
+                    quotaInfo: { remainingFraction: 0.75, resetTime: "2026-12-23T17:23:42Z" },
+                  },
+                  "gemini-3-flash": {
+                    modelProvider: "MODEL_PROVIDER_GOOGLE",
+                    quotaInfo: { remainingFraction: 0.9, resetTime: "2026-12-23T17:23:42Z" },
+                  },
+                  "claude-opus-5-5-thinking": {
+                    modelProvider: "MODEL_PROVIDER_ANTHROPIC",
+                    quotaInfo: { remainingFraction: 0.5, resetTime: "2026-12-23T17:36:33Z" },
+                  },
+                },
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          return new Response("not found", { status: 404 });
+        };
+
+        const usage = yield* makeAntigravityUsageProbe({
+          profileDirectory,
+          authMethod: "oauth-personal",
+          environment: process.env,
+          executable: Effect.succeed({ executablePath, version: "1.6.1" }),
+          cloudCodeBaseUrl: "https://cloudcode.test",
+          fetchImpl,
+        });
+        const limits = yield* usage.probe;
+        expect(limits.unavailable).toBeUndefined();
+        expect(yield* usage.accountEmail).toBe("person@x.com");
+        expect(limits.windows).toEqual([
+          {
+            id: "gemini-5h",
+            kind: "session",
+            label: "Session",
+            usedPercent: 25,
+            resetsAt: "2026-12-23T17:23:42.000Z",
+            windowDurationMins: 300,
+          },
+          {
+            id: "3p-5h",
+            kind: "session",
+            label: "Claude and GPT session",
+            usedPercent: 50,
+            resetsAt: "2026-12-23T17:36:33.000Z",
+            windowDurationMins: 300,
+          },
+        ]);
+        expect(requests).toEqual([
+          {
+            url: "https://cloudcode.test/v1internal:loadCodeAssist",
+            auth: "Bearer oauth-token-123",
+            body: { metadata: { ideType: "ANTIGRAVITY" } },
+          },
+          {
+            url: "https://cloudcode.test/v1internal:fetchAvailableModels",
+            auth: "Bearer oauth-token-123",
+            body: { project: "aicode-consumers" },
+          },
+        ]);
+      }).pipe(Effect.scoped),
+    );
   });
 });

@@ -376,6 +376,11 @@ interface OpenAgyOptions {
   readonly flavorOverrides?: Partial<AcpAdapterFlavor>;
   readonly enableContinuation?: boolean;
   readonly ensureThread?: boolean;
+  readonly lineage?: {
+    readonly parentThreadId: ThreadId | null;
+    readonly relationshipToParent: "subagent" | null;
+    readonly rootThreadId: ThreadId;
+  };
   readonly runtime?:
     | FakeAcpRuntimeOptions
     | ((index: number, input: AntigravityAdapterRuntimeInput) => FakeAcpRuntimeOptions);
@@ -483,7 +488,12 @@ const openAgyHarness = Effect.fn("openAgyHarness")(function* (options: OpenAgyOp
       ? { initialNativeThreadId: options.initialNativeThreadId }
       : {}),
   });
-  const thread = options.ensureThread === false ? undefined : yield* harness.ensureThread();
+  const thread =
+    options.ensureThread === false
+      ? undefined
+      : yield* harness.ensureThread(
+          options.lineage === undefined ? undefined : { lineage: options.lineage },
+        );
   const send = (update: EffectAcpSchema.SessionUpdate, target?: FakeAcpRuntimeController) =>
     (target ?? controllers.at(-1)!).emitSessionUpdate(
       normalizeAntigravitySessionUpdate({ sessionId: SESSION_ID, update }).update,
@@ -522,6 +532,7 @@ const openRunningCommand = Effect.fn("openRunningCommand")(function* (
     readonly initialToolCalls?: ReadonlyArray<EffectAcpSchema.SessionUpdate>;
     readonly skipInitialReply?: boolean;
     readonly skipInitialUsage?: boolean;
+    readonly lineage?: OpenAgyOptions["lineage"];
     readonly hasPendingReply?: () => Effect.Effect<boolean>;
     readonly onFollowUpPrompt?: (input: {
       readonly attempt: number;
@@ -548,6 +559,7 @@ const openRunningCommand = Effect.fn("openRunningCommand")(function* (
   const agy = yield* openAgyHarness({
     ...(options.profileDirectory ? { profileDirectory: options.profileDirectory } : {}),
     ...(options.agentVersion ? { agentVersion: options.agentVersion } : {}),
+    ...(options.lineage ? { lineage: options.lineage } : {}),
     ...(options.hasPendingReply
       ? { flavorOverrides: { hasPendingReply: () => options.hasPendingReply!() } }
       : {}),
@@ -3578,6 +3590,52 @@ describe("AntigravityAdapter mid-turn restart recovery", () => {
         );
       assert.isDefined(released, "the thread still awaits a command silent for 3 hours");
     }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "completes a delegated subagent after its final reply without holding on an unclosed command",
+    () =>
+      Effect.gen(function* () {
+        const profile = yield* makeAgyProfile("t3-agy-subagent-cmd-");
+        const parentThreadId = ThreadId.make("thread-parent-root");
+        const agy = yield* openRunningCommand(
+          { WaitMsBeforeAsync: 10000 },
+          {
+            profileDirectory: profile.dir,
+            agentVersion: "1.6.1",
+            holdsFirstPrompt: true,
+            skipInitialUsage: true,
+            lineage: {
+              parentThreadId,
+              relationshipToParent: "subagent",
+              rootThreadId: parentThreadId,
+            },
+          },
+        );
+        const turn1 = yield* agy.thread.startTurn("summarize the repo");
+        yield* agy.harness.awaitEventOf(
+          "turn_item.updated",
+          (e) => e.turnItem.type === "assistant_message",
+        );
+        const origCmd = agy.harness
+          .turnItems(turn1)
+          .find((i) => i.nativeItemRef?.nativeId === agy.command.toolCallId);
+        assert.isDefined(origCmd);
+        yield* profile.writePlannerStep(0, { status: 3 });
+        yield* agy.send(AGY_USAGE);
+        yield* TestClock.adjust("11 seconds");
+
+        assert.equal((yield* turn1.awaitTerminal()).status, "completed");
+        assert.deepEqual(
+          agy.harness.eventsOf("provider_thread.updated").at(-1)?.providerThread
+            .pendingBackgroundTasks ?? [],
+          [],
+        );
+        assert.equal(
+          agy.harness.turnItems(turn1).find((i) => i.id === origCmd!.id)?.status,
+          "completed",
+        );
+      }).pipe(Effect.provide(layerSession)),
   );
 
   it.effect("keeps an open prompt running when PLANNER_RESPONSE still has pending tool calls", () =>

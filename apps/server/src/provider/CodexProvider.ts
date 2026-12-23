@@ -124,6 +124,25 @@ function routesToNativeOpenai(config: unknown): boolean {
   );
 }
 
+// Local ChatGPT bridges (such as codex-chatgpt-web) override openai_base_url to loopback
+// while keeping the OpenAI provider and signed-in ChatGPT account whose quota Codex tracks.
+function routesToLocalOpenaiBridge(config: unknown): boolean {
+  const decoded = decodeCodexRoutingConfig(config);
+  if (Option.isNone(decoded)) return false;
+  const routing = decoded.value;
+  if ((routing.model_provider ?? "openai") !== "openai") return false;
+  const baseUrl = routing.openai_base_url;
+  if (!baseUrl || !URL.canParse(baseUrl)) return false;
+  const url = new URL(baseUrl);
+  return (
+    (url.protocol === "http:" || url.protocol === "https:") &&
+    (url.hostname === "127.0.0.1" ||
+      url.hostname === "localhost" ||
+      url.hostname === "::1" ||
+      url.hostname === "[::1]")
+  );
+}
+
 /** The origin of the custom endpoint Codex sends model requests to, if it uses one. */
 export function codexCustomEndpoint(config: unknown): string | undefined {
   const baseUrl = codexRouteBaseUrl(config);
@@ -138,7 +157,10 @@ export const codexRoutesSpendNativeQuota = (
   account: CodexSchema.V2GetAccountResponse,
   config: unknown,
 ): boolean =>
-  account.requiresOpenaiAuth && account.account?.type !== "apiKey" && routesToNativeOpenai(config);
+  account.requiresOpenaiAuth &&
+  account.account?.type !== "apiKey" &&
+  (routesToNativeOpenai(config) ||
+    (account.account?.type === "chatgpt" && routesToLocalOpenaiBridge(config)));
 
 const CODEX_APP_SERVER_PROBE_FORCE_KILL_AFTER = "2 seconds" as const;
 const CODEX_CATALOG_REFRESH_TIMEOUT_MS = 3_000;

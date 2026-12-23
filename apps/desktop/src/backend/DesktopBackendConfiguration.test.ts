@@ -68,6 +68,7 @@ function layerEnvironment(
     readonly devServerUrl?: string;
     readonly platform?: NodeJS.Platform;
     readonly resourcesPath?: string;
+    readonly portableExecutableDirectory?: string;
     readonly appVersion?: string;
     readonly processArch?: NodeJS.Architecture;
     readonly otlpTracesUrl?: string;
@@ -92,6 +93,7 @@ function layerEnvironment(
         NodeCrypto.layer,
         DesktopConfig.layerTest({
           T3CODE_HOME: baseDir,
+          PORTABLE_EXECUTABLE_DIR: options?.portableExecutableDirectory,
           T3CODE_PORT: "9999",
           T3CODE_MODE: "desktop",
           T3CODE_DESKTOP_LAN_HOST: "192.168.1.50",
@@ -277,6 +279,46 @@ describe("DesktopBackendConfiguration", () => {
         );
       }),
     ),
+  );
+
+  it.effect("resolvePrimary pins packaged Windows portable backend to its resolved home", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-desktop-backend-portable-test-",
+      });
+      const resourcesPath = path.join(baseDir, "resources");
+      const entryPath = path.join(resourcesPath, "server.asar/apps/server/dist/bin.mjs");
+      yield* fileSystem.makeDirectory(path.dirname(entryPath), { recursive: true });
+      yield* fileSystem.writeFileString(entryPath, "");
+
+      const config = yield* Effect.gen(function* () {
+        const configuration = yield* DesktopBackendConfiguration.DesktopBackendConfiguration;
+        return yield* configuration.resolvePrimary;
+      }).pipe(
+        Effect.provide(
+          layerBackendConfiguration().pipe(
+            Layer.provideMerge(layerServerExposure),
+            Layer.provideMerge(DesktopAppSettings.layerTest()),
+            Layer.provideMerge(DesktopWslServerTree.layerTest()),
+            Layer.provideMerge(DesktopWslEnvironment.layerTest()),
+            Layer.provideMerge(
+              layerEnvironment(baseDir, {
+                appPath: `${resourcesPath}/app.asar`,
+                platform: "win32",
+                resourcesPath,
+                portableExecutableDirectory: path.join(baseDir, "portable"),
+              }),
+            ),
+          ),
+        ),
+      );
+
+      const portableHome = path.join(baseDir, "portable", "data", "t3");
+      assert.equal(config.bootstrap.t3Home, portableHome);
+      assert.equal({ T3CODE_HOME: baseDir, ...config.env }.T3CODE_HOME, portableHome);
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 
   it.effect("resolveWsl pins a default-tracking run to the concrete default distro", () =>

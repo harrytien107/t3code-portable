@@ -40,6 +40,8 @@ const PROBE_TIMEOUT_MS = 30_000;
 const UPDATE_MESSAGE = `Update Antigravity to ${ANTIGRAVITY_USAGE_MIN_VERSION} or newer to see limits.`;
 const SIGN_IN_MESSAGE = "Sign in with Google to see Antigravity limits.";
 const FAILED_MESSAGE = "Could not read Antigravity limits. Refresh provider status to retry.";
+const CLOUD_CODE_BASE_URL = "https://daily-cloudcode-pa.googleapis.com";
+const CLOUD_CODE_TIMEOUT_MS = 10_000;
 
 const UsageBucket = Schema.Struct({
   id: Schema.String,
@@ -64,8 +66,46 @@ const UsageOutput = Schema.Struct({
   }),
 });
 const decodeUsageOutput = Schema.decodeUnknownOption(Schema.fromJsonString(UsageOutput));
+const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const decodeTokenEmail = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Struct({ id_token_email: Schema.optional(Schema.String) })),
+);
+const decodeOAuthAccessToken = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      access_token: Schema.optional(Schema.String),
+      token: Schema.optional(
+        Schema.Struct({
+          access_token: Schema.optional(Schema.String),
+        }),
+      ),
+    }),
+  ),
+);
+const decodeCloudCodeLoadResponse = Schema.decodeUnknownOption(
+  Schema.Struct({
+    cloudaicompanionProject: Schema.optional(
+      Schema.Union([Schema.String, Schema.Struct({ id: Schema.optional(Schema.String) })]),
+    ),
+  }),
+);
+const decodeCloudCodeAvailableModelsResponse = Schema.decodeUnknownOption(
+  Schema.Struct({
+    models: Schema.optional(
+      Schema.Record(
+        Schema.String,
+        Schema.Struct({
+          modelProvider: Schema.optional(Schema.String),
+          quotaInfo: Schema.optional(
+            Schema.Struct({
+              remainingFraction: Schema.optional(Schema.Number),
+              resetTime: Schema.optional(Schema.String),
+            }),
+          ),
+        }),
+      ),
+    ),
+  }),
 );
 
 const WINDOWS: Record<
@@ -131,6 +171,125 @@ function antigravityUsageOutputToLimits(
       });
 }
 
+function extractOAuthAccessToken(text: string): string | undefined {
+  const decoded = Option.getOrUndefined(decodeOAuthAccessToken(text));
+  const accessToken = decoded?.token?.access_token?.trim() || decoded?.access_token?.trim();
+  return accessToken && accessToken.length > 0 ? accessToken : undefined;
+}
+
+interface ModelQuotaBucket {
+  readonly remainingFraction: number;
+  readonly resetsAt: string | undefined;
+}
+
+function pickBindingModelQuota(
+  current: ModelQuotaBucket | undefined,
+  candidate: ModelQuotaBucket,
+): ModelQuotaBucket {
+  if (current === undefined) return candidate;
+  if (current.resetsAt === undefined && candidate.resetsAt !== undefined) return candidate;
+  if (current.resetsAt !== undefined && candidate.resetsAt === undefined) return current;
+  return candidate.remainingFraction < current.remainingFraction ? candidate : current;
+}
+
+function cloudCodeModelsToUsageWindows(payload: unknown): ReadonlyArray<ServerProviderUsageWindow> {
+  const models = Option.getOrUndefined(decodeCloudCodeAvailableModelsResponse(payload))?.models;
+  if (!models) return [];
+  let gemini: ModelQuotaBucket | undefined;
+  let thirdParty: ModelQuotaBucket | undefined;
+
+  for (const [modelId, entry] of Object.entries(models)) {
+    if (modelId.startsWith("tab_")) continue;
+    const fraction = entry.quotaInfo?.remainingFraction;
+    if (fraction === undefined || !Number.isFinite(fraction)) continue;
+    const reset = DateTime.make(entry.quotaInfo?.resetTime ?? "");
+    const resetsAt =
+      Option.isSome(reset) && DateTime.toEpochMillis(reset.value) > 0
+        ? DateTime.formatIso(reset.value)
+        : undefined;
+    const bucket: ModelQuotaBucket = { remainingFraction: fraction, resetsAt };
+    const isGemini =
+      entry.modelProvider === "MODEL_PROVIDER_GOOGLE" || modelId.toLowerCase().startsWith("gemini");
+    if (isGemini) {
+      gemini = pickBindingModelQuota(gemini, bucket);
+    } else {
+      thirdParty = pickBindingModelQuota(thirdParty, bucket);
+    }
+  }
+
+  const windows: ServerProviderUsageWindow[] = [];
+  if (gemini !== undefined) {
+    windows.push({
+      id: "gemini-5h",
+      kind: "session",
+      label: "Session",
+      usedPercent: clampPercent((1 - gemini.remainingFraction) * 100),
+      ...(gemini.resetsAt ? { resetsAt: gemini.resetsAt } : {}),
+      windowDurationMins: 5 * 60,
+    });
+  }
+  if (thirdParty !== undefined) {
+    windows.push({
+      id: "3p-5h",
+      kind: "session",
+      label: "Claude and GPT session",
+      usedPercent: clampPercent((1 - thirdParty.remainingFraction) * 100),
+      ...(thirdParty.resetsAt ? { resetsAt: thirdParty.resetsAt } : {}),
+      windowDurationMins: 5 * 60,
+    });
+  }
+  return windows.length > 0
+    ? sortUsageWindows(ProviderDriverKind.make("antigravity"), windows)
+    : [];
+}
+
+// `agy usage --json` calls retrieveUserQuotaSummary, which can return 500 for some accounts
+// whose fetchAvailableModels endpoint still exposes live per-model quota fractions.
+const readCloudCodeModelQuotaLimits = Effect.fn("AntigravityUsage.readCloudCodeModelQuota")(
+  function* (input: {
+    readonly accessToken: string;
+    readonly checkedAt: string;
+    readonly baseUrl: string;
+    readonly fetchImpl: typeof globalThis.fetch;
+  }) {
+    const postJson = (endpoint: string, body: Record<string, unknown>) =>
+      Effect.tryPromise({
+        try: async (signal) => {
+          const response = await input.fetchImpl(`${input.baseUrl}${endpoint}`, {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${input.accessToken}`,
+              "Content-Type": "application/json",
+            },
+            body: encodeJson(body),
+            signal: AbortSignal.any([signal, AbortSignal.timeout(CLOUD_CODE_TIMEOUT_MS)]),
+          });
+          if (!response.ok) return undefined;
+          return (await response.json()) as unknown;
+        },
+        catch: () => undefined,
+      }).pipe(Effect.orElseSucceed(() => undefined));
+
+    const loaded = yield* postJson("/v1internal:loadCodeAssist", {
+      metadata: { ideType: "ANTIGRAVITY" },
+    });
+    const projectValue = Option.getOrUndefined(
+      decodeCloudCodeLoadResponse(loaded),
+    )?.cloudaicompanionProject;
+    const project =
+      typeof projectValue === "string" ? projectValue.trim() : projectValue?.id?.trim();
+
+    const modelsPayload = yield* postJson(
+      "/v1internal:fetchAvailableModels",
+      project ? { project } : {},
+    );
+    const windows = cloudCodeModelsToUsageWindows(modelsPayload);
+    const limits: ServerProviderUsageLimits | undefined =
+      windows.length > 0 ? { checkedAt: input.checkedAt, windows } : undefined;
+    return limits;
+  },
+);
+
 export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(function* (input: {
   readonly profileDirectory: string;
   readonly authMethod: AntigravitySettings["authMethod"];
@@ -141,6 +300,8 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
     AntigravityInstallationError,
     Scope.Scope
   >;
+  readonly cloudCodeBaseUrl?: string;
+  readonly fetchImpl?: typeof globalThis.fetch;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const digest = yield* Digest.Digest;
@@ -244,6 +405,44 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
       { concurrency: "unbounded" },
     );
 
+    const readCliEmail = Effect.fn("AntigravityUsage.readCliEmail")(function* () {
+      // The JSON omits identity; prefer this invocation's auth log over a token file without an email.
+      const log = yield* collectUint8StreamText({
+        stream: fs.stream(logFile, { bytesToRead: 256 * 1024 }),
+      }).pipe(Effect.orElseSucceed(() => undefined));
+      return (
+        log?.text.match(
+          /server_oauth\.go:\d+\] applyAuthResult: email=([^,\s@]+@[^,\s@]+), authMethod=/u,
+        )?.[1] ?? stored.email
+      );
+    });
+
+    const readFallbackLimits = Effect.fn("AntigravityUsage.readFallbackLimits")(function* () {
+      const tokenText = yield* fs.readFileString(copy).pipe(
+        Effect.catch(() => fs.readFileString(path.join(profile, token))),
+        Effect.orElseSucceed(() => undefined),
+      );
+      const accessToken = tokenText === undefined ? undefined : extractOAuthAccessToken(tokenText);
+      if (!accessToken) return undefined;
+      const fallback = yield* readCloudCodeModelQuotaLimits({
+        accessToken,
+        checkedAt,
+        baseUrl: input.cloudCodeBaseUrl ?? CLOUD_CODE_BASE_URL,
+        fetchImpl: input.fetchImpl ?? globalThis.fetch,
+      });
+      if (!fallback) return undefined;
+      if (
+        (yield* activeToken) !== token ||
+        (yield* tokenIdentity(path.join(profile, token))).fingerprint !== stored.fingerprint
+      ) {
+        lastRead = undefined;
+        return yield* Effect.fail("credentialChanged" as const);
+      }
+      const email = yield* readCliEmail();
+      lastRead = { token, fingerprint: stored.fingerprint, email };
+      return { ...fallback, cliEmail: email };
+    });
+
     // The CLI used a private copy. A session may have replaced the original while it ran,
     // even when neither credential carries an email.
     if (
@@ -255,18 +454,13 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
     }
     if (Number(exitCode) === 0) {
       const limits = antigravityUsageOutputToLimits(stdout.text, checkedAt);
-      if (!limits.windows.length) return limits;
-
-      // The JSON omits identity; prefer this invocation's auth log over a token file without an email.
-      const log = yield* collectUint8StreamText({
-        stream: fs.stream(logFile, { bytesToRead: 256 * 1024 }),
-      }).pipe(Effect.orElseSucceed(() => undefined));
-      const email =
-        log?.text.match(
-          /server_oauth\.go:\d+\] applyAuthResult: email=([^,\s@]+@[^,\s@]+), authMethod=/u,
-        )?.[1] ?? stored.email;
-      lastRead = { token, fingerprint: stored.fingerprint, email };
-      return { ...limits, cliEmail: email };
+      if (limits.windows.length > 0) {
+        const email = yield* readCliEmail();
+        lastRead = { token, fingerprint: stored.fingerprint, email };
+        return { ...limits, cliEmail: email };
+      }
+      const fallback = yield* readFallbackLimits();
+      return fallback ?? limits;
     }
     if (/please sign in/i.test(stderr.text)) {
       lastRead = undefined;
@@ -284,6 +478,8 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
         message: UPDATE_MESSAGE,
       });
     }
+    const fallback = yield* readFallbackLimits();
+    if (fallback) return fallback;
     return yield* Effect.logWarning("Antigravity usage read failed.", {
       exitCode: Number(exitCode),
     }).pipe(

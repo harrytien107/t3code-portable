@@ -11854,7 +11854,14 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 const hasPriorDetachedCommands =
                   canDetachOpenPromptCommands &&
                   (yield* hasRunningDetachedOutlivingCommands(context.nativeThreadId));
-                if (detachableCommands.length > 0 || hasPriorDetachedCommands) {
+                // A delegated subagent that already wrote its final reply must not hold completion
+                // for 30 minutes on an unclosed shell; recycle its runtime so the parent gets the result.
+                const isDelegatedSubagent =
+                  context.input.appThread.lineage.relationshipToParent === "subagent";
+                if (
+                  !isDelegatedSubagent &&
+                  (detachableCommands.length > 0 || hasPriorDetachedCommands)
+                ) {
                   context.unsettledReplyVerifyFiber = undefined;
                   if (detachableCommands.length > 0) {
                     const newlyAwaited: Array<string> = [];
@@ -11886,6 +11893,23 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 if (backgroundActivity !== undefined) return "skipped" as const;
                 context.unsettledReplyVerifyFiber = undefined;
                 openAgentRequests.clear();
+                if (
+                  isDelegatedSubagent &&
+                  (detachableCommands.length > 0 || hasPriorDetachedCommands)
+                ) {
+                  const detachedOwners = yield* Ref.get(detachedUnawaitedTools);
+                  yield* Ref.update(detachedAwaitedToolIds, (current) => {
+                    const next = new Map(current);
+                    for (const tool of detachableCommands) next.delete(tool.toolCallId);
+                    for (const [toolCallId, owner] of detachedOwners) {
+                      if (owner.nativeThreadId === context.nativeThreadId) next.delete(toolCallId);
+                    }
+                    return next;
+                  });
+                  for (const tool of detachableCommands) {
+                    yield* emitTool(context, tool, "completed");
+                  }
+                }
                 yield* quarantineNativeTransportAtGeneration(runtimeGeneration);
                 yield* advanceRuntimeCallbackGeneration;
                 yield* requireRuntimeRestart;

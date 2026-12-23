@@ -305,6 +305,31 @@ describe("DesktopServerExposure", () => {
     ),
   );
 
+  it.effect(
+    "skips WSL and Hyper-V Default Switch adapters while keeping external switches eligible",
+    () =>
+      withHarness(
+        {
+          "vEthernet (WSL)": [{ address: "172.24.144.1", family: "IPv4", internal: false }],
+          "vEthernet (WSL (Hyper-V firewall))": [
+            { address: "172.25.144.1", family: "IPv4", internal: false },
+          ],
+          "vEthernet (Default Switch)": [
+            { address: "172.20.96.1", family: "IPv4", internal: false },
+          ],
+          "vEthernet (External)": [{ address: "192.168.1.30", family: "IPv4", internal: false }],
+          Ethernet: [{ address: "192.168.1.20", family: "IPv4", internal: false }],
+        },
+        Effect.gen(function* () {
+          const serverExposure = yield* DesktopServerExposure.DesktopServerExposure;
+          yield* serverExposure.configureFromSettings({ port: 4173 });
+
+          const change = yield* serverExposure.setMode("network-accessible");
+          assert.equal(change.state.advertisedHost, "192.168.1.30");
+        }),
+      ),
+  );
+
   it.effect("advertises the current LAN address after the network changes", () => {
     const networkInterfaces: Record<
       string,

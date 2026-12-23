@@ -1166,4 +1166,48 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
       }),
     ),
   );
+
+  it.effect("omits executable compile-cache hooks for Windows portable builds", () =>
+    Effect.gen(function* () {
+      const portable = yield* createBuildConfig(
+        "win",
+        "portable",
+        "0.1.17",
+        false,
+        false,
+        undefined,
+        undefined,
+      );
+      const nsis = yield* createBuildConfig(
+        "win",
+        "nsis",
+        "0.1.17",
+        false,
+        false,
+        undefined,
+        undefined,
+      );
+
+      assert.isUndefined(portable.afterPack);
+      assert.isString(nsis.afterPack);
+    }),
+  );
+
+  it.effect("validates Windows portable payloads without executing binaries", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fixture = yield* makeWindowsPayloadFixture({ copyUnpackedNatives: true });
+        const result = yield* validateWindowsPackagedPayload({
+          stageDistDir: fixture.stageDistDir,
+          appExecutableName: fixture.appExecutableName,
+          targetArch: "x64",
+          appVersion: WINDOWS_PAYLOAD_FIXTURE_VERSION,
+          skipExecution: true,
+        });
+
+        assert.equal(result.packagedAppDir, fixture.packagedAppDir);
+        assert.deepStrictEqual(result.unpackedFiles, ["node_modules/native/addon.node"]);
+      }),
+    ).pipe(Effect.provideService(HostProcess.Platform, "win32")),
+  );
 });
